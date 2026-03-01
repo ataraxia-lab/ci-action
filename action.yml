@@ -1,0 +1,134 @@
+name: 'Ataraxia CI'
+description: 'Run Ataraxia tests in your CI/CD pipeline'
+branding:
+  icon: 'shield'
+  color: 'orange'
+
+inputs:
+  api-key:
+    description: 'Your Ataraxia API key (starts with atx_)'
+    required: true
+  base-url:
+    description: 'Ataraxia API base URL'
+    required: false
+    default: 'https://backend.getataraxia.io'
+  poll-interval:
+    description: 'Seconds between status checks'
+    required: false
+    default: '10'
+  timeout:
+    description: 'Maximum seconds to wait for test completion'
+    required: false
+    default: '3600'
+
+outputs:
+  test-run-id:
+    description: 'The test run ID'
+    value: ${{ steps.run.outputs.test-run-id }}
+  status:
+    description: 'Final test run status (passed | failed | cancelled | timeout)'
+    value: ${{ steps.run.outputs.status }}
+  summary:
+    description: 'Test run summary (total, passed, failed, skipped)'
+    value: ${{ steps.run.outputs.summary }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Run Ataraxia tests
+      id: run
+      shell: bash
+      env:
+        ATARAXIA_API_KEY: ${{ inputs.api-key }}
+        ATARAXIA_BASE_URL: ${{ inputs.base-url }}
+        POLL_INTERVAL: ${{ inputs.poll-interval }}
+        TIMEOUT: ${{ inputs.timeout }}
+      run: |
+        set -euo pipefail
+
+        AUTH_HEADER="Authorization: Bearer ${ATARAXIA_API_KEY}"
+
+        RUN_URL="${ATARAXIA_BASE_URL}/api-key/test-runs/run"
+        GET_URL="${ATARAXIA_BASE_URL}/api-key/test-runs"
+
+        # 1. Trigger test run
+        echo "Triggering test run..."
+        RESPONSE=$(curl -sf -X POST "${RUN_URL}" \
+          -H "${AUTH_HEADER}" \
+          -H "Content-Type: application/json")
+
+        TEST_RUN_ID=$(echo "$RESPONSE" | jq -r '.testRunId')
+
+        if [ -z "$TEST_RUN_ID" ] || [ "$TEST_RUN_ID" = "null" ]; then
+          echo "::error::Failed to trigger test run. Response: ${RESPONSE}"
+          exit 1
+        fi
+
+        echo "Test run started: ${TEST_RUN_ID}"
+        echo "test-run-id=${TEST_RUN_ID}" >> "$GITHUB_OUTPUT"
+
+        # 2. Poll for completion
+        ELAPSED=0
+
+        while [ "$ELAPSED" -lt "$TIMEOUT" ]; do
+          POLL_RESPONSE=$(curl -sf "${GET_URL}/${TEST_RUN_ID}" \
+            -H "${AUTH_HEADER}")
+
+          STATUS=$(echo "$POLL_RESPONSE" | jq -r '.data.status')
+
+          case "$STATUS" in
+            passed)
+              SUMMARY=$(echo "$POLL_RESPONSE" | jq -c '.data.summary')
+              TOTAL=$(echo "$POLL_RESPONSE" | jq -r '.data.summary.total')
+              PASSED=$(echo "$POLL_RESPONSE" | jq -r '.data.summary.passed')
+              FAILED=$(echo "$POLL_RESPONSE" | jq -r '.data.summary.failed')
+              SKIPPED=$(echo "$POLL_RESPONSE" | jq -r '.data.summary.skipped')
+
+              echo ""
+              echo "All tests passed (${PASSED}/${TOTAL})"
+              echo "  Passed:  ${PASSED}"
+              echo "  Failed:  ${FAILED}"
+              echo "  Skipped: ${SKIPPED}"
+
+              echo "status=passed" >> "$GITHUB_OUTPUT"
+              echo "summary=${SUMMARY}" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+            failed)
+              SUMMARY=$(echo "$POLL_RESPONSE" | jq -c '.data.summary')
+              TOTAL=$(echo "$POLL_RESPONSE" | jq -r '.data.summary.total')
+              PASSED=$(echo "$POLL_RESPONSE" | jq -r '.data.summary.passed')
+              FAILED=$(echo "$POLL_RESPONSE" | jq -r '.data.summary.failed')
+              SKIPPED=$(echo "$POLL_RESPONSE" | jq -r '.data.summary.skipped')
+
+              echo ""
+              echo "::error::Tests failed (${FAILED}/${TOTAL} failed)"
+              echo "  Passed:  ${PASSED}"
+              echo "  Failed:  ${FAILED}"
+              echo "  Skipped: ${SKIPPED}"
+
+              # Print failed flow details
+              echo ""
+              echo "Failed flows:"
+              echo "$POLL_RESPONSE" | jq -r '.data.results[] | select(.status == "failed") | "  - \(.flowName): \(.error.message // "unknown error")"'
+
+              echo "status=failed" >> "$GITHUB_OUTPUT"
+              echo "summary=${SUMMARY}" >> "$GITHUB_OUTPUT"
+              exit 1
+              ;;
+            cancelled)
+              echo "::error::Test run was cancelled"
+              echo "status=cancelled" >> "$GITHUB_OUTPUT"
+              exit 1
+              ;;
+            *)
+              echo "Status: ${STATUS} (${ELAPSED}s / ${TIMEOUT}s)"
+              sleep "$POLL_INTERVAL"
+              ELAPSED=$((ELAPSED + POLL_INTERVAL))
+              ;;
+          esac
+        done
+
+        echo "::error::Timeout after ${TIMEOUT}s waiting for test run ${TEST_RUN_ID}"
+        echo "status=timeout" >> "$GITHUB_OUTPUT"
+        exit 1
